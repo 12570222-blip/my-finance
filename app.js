@@ -32,6 +32,16 @@ const ACCOUNT_TYPES = {
 };
 const EXPENSE_CATEGORIES = ["飲食", "交通", "居住", "日用", "娛樂", "醫療", "其他"];
 const INCOME_CATEGORIES = ["薪資", "獎金", "股利或投資收益", "其他"];
+const CURRENCIES = {
+  TWD: { label: "TWD 台幣", short: "TWD", defaultRate: 1 },
+  USD: { label: "USD 美金", short: "USD", defaultRate: 32.5 },
+  JPY: { label: "JPY 日圓", short: "JPY", defaultRate: 0.21 },
+  EUR: { label: "EUR 歐元", short: "EUR", defaultRate: 35.0 },
+  HKD: { label: "HKD 港幣", short: "HKD", defaultRate: 4.18 },
+  GBP: { label: "GBP 英鎊", short: "GBP", defaultRate: 41.0 },
+  CNY: { label: "CNY 人民幣", short: "CNY", defaultRate: 4.45 },
+  AUD: { label: "AUD 澳幣", short: "AUD", defaultRate: 20.5 }
+};
 const PAGE_TITLES = {
   "/": "首頁儀表板",
   "/transactions": "收支記帳",
@@ -81,6 +91,7 @@ const state = {
   ui: {
     txFormType: "expense",
     txMonth: getTodayStr().slice(0, 7),
+    dashboardExpenseMonth: getTodayStr().slice(0, 7),
     txFilterType: "all",
     txFilterCategory: "all",
     txFilterAccount: "all",
@@ -176,6 +187,75 @@ function closeModal() {
   document.getElementById("modal-body").replaceChildren();
 }
 
+function createCurrencyAmountField({
+  defaultCurrency = "TWD",
+  defaultOriginalAmount = "",
+  defaultRate = 1,
+  allowNegative = false,
+  placeholder = "金額"
+} = {}) {
+  const curSelect = el("select", { className: "form-control currency-select" },
+    Object.entries(CURRENCIES).map(([code, info]) =>
+      el("option", { value: code, selected: code === defaultCurrency }, info.label)
+    )
+  );
+  const amountInput = el("input", {
+    type: "number",
+    step: defaultCurrency === "TWD" ? "1" : "any",
+    min: allowNegative ? undefined : "0.0001",
+    className: "form-control amount-input",
+    placeholder,
+    value: defaultOriginalAmount !== "" ? String(defaultOriginalAmount) : "",
+    required: true
+  });
+  const rateInput = el("input", {
+    type: "number",
+    step: "any",
+    min: "0.0001",
+    className: "form-control rate-input",
+    title: "對新台幣匯率",
+    placeholder: "匯率",
+    value: String(defaultRate || CURRENCIES[defaultCurrency]?.defaultRate || 1)
+  });
+  const preview = el("div", { className: "twd-preview" });
+
+  const syncUi = () => {
+    const cur = curSelect.value;
+    const isTwd = cur === "TWD";
+    rateInput.classList.toggle("hidden", isTwd);
+    amountInput.step = isTwd ? "1" : "any";
+    const orig = Number(amountInput.value) || 0;
+    const rate = isTwd ? 1 : (Number(rateInput.value) || 0);
+    const twd = Math.round(orig * rate);
+    preview.textContent = isTwd ? "" : `約折合新台幣 ${formatCurrency(twd)}（匯率 ${rate}）`;
+  };
+
+  curSelect.addEventListener("change", () => {
+    const cur = curSelect.value;
+    rateInput.value = String(CURRENCIES[cur]?.defaultRate ?? 1);
+    syncUi();
+  });
+  amountInput.addEventListener("input", syncUi);
+  rateInput.addEventListener("input", syncUi);
+  syncUi();
+
+  const container = el("div", {}, [
+    el("div", { className: "currency-amount-wrap" }, [curSelect, amountInput, rateInput]),
+    preview
+  ]);
+
+  return {
+    container,
+    getValues: () => {
+      const currency = curSelect.value;
+      const originalAmount = Number(amountInput.value) || 0;
+      const exchangeRate = currency === "TWD" ? 1 : (Number(rateInput.value) || 1);
+      const twdAmount = Math.round(originalAmount * exchangeRate);
+      return { currency, originalAmount, exchangeRate, twdAmount };
+    }
+  };
+}
+
 // ==========================================
 // 4. 純函式計算引擎（N4：由原始紀錄即時推算）
 // ==========================================
@@ -241,6 +321,8 @@ function computePortfolio(trades, holdings) {
       map[sym] = {
         symbol: sym,
         name: t.name || sym,
+        currency: t.currency || "TWD",
+        exchangeRate: Number(t.exchangeRate) || 1,
         qty: 0,
         holdingCost: 0,
         realizedPnL: 0,
@@ -249,23 +331,26 @@ function computePortfolio(trades, holdings) {
     }
     const pos = map[sym];
     if (t.name) pos.name = t.name;
+    if (t.currency) pos.currency = t.currency;
+    if (t.exchangeRate) pos.exchangeRate = Number(t.exchangeRate) || 1;
 
     const q = Number(t.quantity) || 0;
     const p = Number(t.price) || 0;
+    const rate = Number(t.exchangeRate) || 1;
     const fee = Math.round(Number(t.fee) || 0);
 
-    if (t.side === "buy") {
+    if (t.side === "buy" || t.side === "initial") {
       pos.qty += q;
-      pos.holdingCost += Math.round(q * p + fee);
+      pos.holdingCost += Math.round(q * p * rate + fee);
     } else if (t.side === "sell") {
       const avg = pos.qty > 0 ? pos.holdingCost / pos.qty : 0;
       const soldCost = Math.round(avg * q);
-      const proceeds = Math.round(q * p - fee);
+      const proceeds = Math.round(q * p * rate - fee);
       pos.realizedPnL += proceeds - soldCost;
       pos.qty = Math.max(0, pos.qty - q);
       pos.holdingCost = pos.qty === 0 ? 0 : Math.max(0, pos.holdingCost - soldCost);
     } else if (t.side === "dividend") {
-      pos.dividends += Math.round(q * p - fee);
+      pos.dividends += Math.round(q * p * rate - fee);
     }
   }
 
@@ -282,8 +367,9 @@ function computePortfolio(trades, holdings) {
 
     if (pos.qty > 0) {
       const currentPrice = Number(holdings[pos.symbol]?.currentPrice) || 0;
+      const priceRate = pos.currency === "TWD" ? 1 : (Number(holdings[pos.symbol]?.exchangeRate) || pos.exchangeRate || 1);
       const avgCost = pos.holdingCost / pos.qty;
-      const marketValue = Math.round(pos.qty * currentPrice);
+      const marketValue = Math.round(pos.qty * currentPrice * priceRate);
       const unrealizedPnL = marketValue - pos.holdingCost;
       const totalGain = unrealizedPnL + pos.realizedPnL + pos.dividends;
       const returnPct = pos.holdingCost > 0 ? (totalGain / pos.holdingCost) * 100 : 0;
@@ -318,7 +404,7 @@ function computePortfolio(trades, holdings) {
   };
 }
 
-function computeDashboardMetrics(accounts, transactions, trades, holdings, monthStr) {
+function computeDashboardMetrics(accounts, transactions, trades, holdings, currentMonthStr, expenseMonthStr = currentMonthStr) {
   const accSummary = computeAccountBalances(accounts, transactions);
   const portfolio = computePortfolio(trades, holdings);
 
@@ -330,15 +416,21 @@ function computeDashboardMetrics(accounts, transactions, trades, holdings, month
 
   let monthIncome = 0;
   let monthExpense = 0;
+  let selectedMonthExpense = 0;
   const catMap = {};
 
   for (const tx of transactions) {
-    if ((tx.date || "").slice(0, 7) !== monthStr) continue;
+    const txMonth = (tx.date || "").slice(0, 7);
     const amt = Math.round(Number(tx.amount) || 0);
-    if (tx.type === "income") {
-      monthIncome += amt;
-    } else if (tx.type === "expense") {
-      monthExpense += amt;
+    if (txMonth === currentMonthStr) {
+      if (tx.type === "income") {
+        monthIncome += amt;
+      } else if (tx.type === "expense") {
+        monthExpense += amt;
+      }
+    }
+    if (txMonth === expenseMonthStr && tx.type === "expense") {
+      selectedMonthExpense += amt;
       const cat = tx.category || "其他";
       catMap[cat] = (catMap[cat] || 0) + amt;
     }
@@ -348,7 +440,7 @@ function computeDashboardMetrics(accounts, transactions, trades, holdings, month
     .map(([category, amount]) => ({
       category,
       amount,
-      pct: monthExpense > 0 ? (amount / monthExpense) * 100 : 0
+      pct: selectedMonthExpense > 0 ? (amount / selectedMonthExpense) * 100 : 0
     }))
     .sort((a, b) => b.amount - a.amount);
 
@@ -368,6 +460,7 @@ function computeDashboardMetrics(accounts, transactions, trades, holdings, month
     netWorth,
     monthIncome,
     monthExpense,
+    selectedMonthExpense,
     monthBalance: monthIncome - monthExpense,
     expenseCategories,
     recentTransactions
@@ -821,12 +914,14 @@ function renderDonutChart(cashAssets, stockAssets) {
 
 function renderDashboardPage() {
   const currentMonth = getTodayStr().slice(0, 7);
+  const expenseMonth = state.ui.dashboardExpenseMonth || currentMonth;
   const metrics = computeDashboardMetrics(
     state.accounts,
     state.transactions,
     state.trades,
     state.holdings,
-    currentMonth
+    currentMonth,
+    expenseMonth
   );
   const accNameMap = Object.fromEntries(state.accounts.map((a) => [a.id, a.name]));
 
@@ -908,11 +1003,24 @@ function renderDashboardPage() {
       ]),
       el("div", { className: "card" }, [
         el("div", { className: "card-header" }, [
-          el("h2", { className: "card-title" }, "本月支出分類圖"),
-          el("span", { className: "text-muted", style: "font-size: 12px;" }, `合計 ${formatCurrency(metrics.monthExpense)}`)
+          el("h2", { className: "card-title" }, "支出分類圖"),
+          el("div", { style: "display: flex; align-items: center; gap: 8px;" }, [
+            el("input", {
+              type: "month",
+              className: "form-control month-picker-sm",
+              value: expenseMonth,
+              onChange: (e) => {
+                if (e.target.value) {
+                  state.ui.dashboardExpenseMonth = e.target.value;
+                  renderApp();
+                }
+              }
+            }),
+            el("span", { className: "text-muted", style: "font-size: 12px;" }, `合計 ${formatCurrency(metrics.selectedMonthExpense)}`)
+          ])
         ]),
         metrics.expenseCategories.length === 0
-          ? el("div", { className: "empty-state" }, "本月尚無支出紀錄")
+          ? el("div", { className: "empty-state" }, `${expenseMonth} 尚無支出紀錄`)
           : el("div", { className: "bar-list" }, metrics.expenseCategories.map((item) =>
               el("div", { className: "bar-row" }, [
                 el("div", { className: "bar-meta" }, [
@@ -953,13 +1061,11 @@ function renderAccountsPage() {
   const typeSelect = el("select", { className: "form-control" }, Object.entries(ACCOUNT_TYPES).map(([k, v]) =>
     el("option", { value: k }, v.label)
   ));
-  const openingInput = el("input", {
-    type: "number",
-    step: "1",
-    className: "form-control",
-    placeholder: "負債請輸入負數（例：-10000）",
-    value: "0",
-    required: true
+  const openingField = createCurrencyAmountField({
+    defaultCurrency: "TWD",
+    defaultOriginalAmount: "0",
+    allowNegative: true,
+    placeholder: "負債請輸入負數（例：-10000）"
   });
 
   const submitBtn = el("button", { type: "submit", className: "btn btn-primary" }, "新增帳戶");
@@ -968,7 +1074,7 @@ function renderAccountsPage() {
     e.preventDefault();
     const name = nameInput.value.trim();
     const type = typeSelect.value;
-    const openingBalance = Math.round(Number(openingInput.value) || 0);
+    const { currency, originalAmount, exchangeRate, twdAmount } = openingField.getValues();
     if (!name) {
       showToast("請輸入帳戶名稱", "error");
       return;
@@ -980,7 +1086,10 @@ function renderAccountsPage() {
       const payload = {
         name,
         type,
-        openingBalance,
+        openingBalance: twdAmount,
+        currency,
+        originalOpeningBalance: originalAmount,
+        exchangeRate,
         createdAt: new Date().toISOString()
       };
       const { id, synced } = await cloudAdd("accounts", payload);
@@ -999,15 +1108,25 @@ function renderAccountsPage() {
     const editType = el("select", { className: "form-control" }, Object.entries(ACCOUNT_TYPES).map(([k, v]) =>
       el("option", { value: k, selected: acc.type === k }, v.label)
     ));
-    const editOpening = el("input", { type: "number", step: "1", className: "form-control", value: String(acc.openingBalance ?? 0), required: true });
+    const editOpeningField = createCurrencyAmountField({
+      defaultCurrency: acc.currency || "TWD",
+      defaultOriginalAmount: acc.originalOpeningBalance ?? acc.openingBalance ?? 0,
+      defaultRate: acc.exchangeRate || 1,
+      allowNegative: true,
+      placeholder: "負債請填負數"
+    });
 
     const form = el("form", {
       onSubmit: async (e) => {
         e.preventDefault();
+        const { currency, originalAmount, exchangeRate, twdAmount } = editOpeningField.getValues();
         const updated = {
           name: editName.value.trim(),
           type: editType.value,
-          openingBalance: Math.round(Number(editOpening.value) || 0)
+          openingBalance: twdAmount,
+          currency,
+          originalOpeningBalance: originalAmount,
+          exchangeRate
         };
         if (!updated.name) return;
         const { synced } = await cloudUpdate("accounts", acc.id, updated);
@@ -1020,7 +1139,7 @@ function renderAccountsPage() {
     }, [
       el("div", { className: "form-group", style: "margin-bottom: 10px;" }, [el("label", {}, "帳戶名稱"), editName]),
       el("div", { className: "form-group", style: "margin-bottom: 10px;" }, [el("label", {}, "帳戶類型"), editType]),
-      el("div", { className: "form-group", style: "margin-bottom: 16px;" }, [el("label", {}, "期初餘額（負債請填負數）"), editOpening]),
+      el("div", { className: "form-group", style: "margin-bottom: 16px;" }, [el("label", {}, "期初餘額（負債請填負數）"), editOpeningField.container]),
       el("div", { style: "display: flex; gap: 10px; justify-content: flex-end;" }, [
         el("button", { type: "button", className: "btn btn-outline", onClick: closeModal }, "取消"),
         el("button", { type: "submit", className: "btn btn-primary" }, "儲存變更")
@@ -1060,7 +1179,7 @@ function renderAccountsPage() {
               el("div", {}, [
                 el("div", { style: "font-weight: 600;" }, acc.name),
                 el("div", { className: "text-muted", style: "font-size: 12px;" },
-                  `${ACCOUNT_TYPES[acc.type]?.label || acc.type} · 期初 ${formatCurrency(acc.openingBalance)}`
+                  `${ACCOUNT_TYPES[acc.type]?.label || acc.type} · 期初 ${formatCurrency(acc.openingBalance)}${acc.currency && acc.currency !== "TWD" ? ` (${acc.currency} ${acc.originalOpeningBalance ?? ""})` : ""}`
                 )
               ]),
               el("div", { className: "account-actions" }, [
@@ -1084,7 +1203,7 @@ function renderAccountsPage() {
       el("form", { className: "form-grid", onSubmit: handleAddAccount }, [
         el("div", { className: "form-group" }, [el("label", {}, "帳戶名稱"), nameInput]),
         el("div", { className: "form-group" }, [el("label", {}, "帳戶類型"), typeSelect]),
-        el("div", { className: "form-group" }, [el("label", {}, "期初餘額（元）"), openingInput]),
+        el("div", { className: "form-group" }, [el("label", {}, "期初餘額（折合台幣）"), openingField.container]),
         submitBtn
       ])
     ]),
@@ -1130,7 +1249,12 @@ function renderTransactionTable(list, accNameMap, { readonly = false, onEdit, on
           el("td", {}, el("span", { className: `badge ${badgeClass}` }, typeLabel)),
           el("td", {}, tx.type === "transfer" ? "帳戶轉帳" : (tx.category || "其他")),
           el("td", {}, accDisplay),
-          el("td", { className: `num ${amtClass}` }, el("strong", {}, amtText)),
+          el("td", { className: `num ${amtClass}` }, [
+            el("strong", {}, amtText),
+            tx.currency && tx.currency !== "TWD"
+              ? el("div", { className: "text-muted", style: "font-size: 11px;" }, `${tx.currency} ${tx.originalAmount ?? ""}`)
+              : null
+          ]),
           el("td", { className: "text-muted" }, tx.note || "—"),
           readonly
             ? null
@@ -1152,7 +1276,11 @@ function renderTransactionsPage() {
   const categories = type === "income" ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
 
   let selectedCategory = categories[0];
-  const amountInput = el("input", { type: "number", min: "1", step: "1", className: "form-control", placeholder: "正整數金額", required: true });
+  const amountField = createCurrencyAmountField({
+    defaultCurrency: "TWD",
+    allowNegative: false,
+    placeholder: "金額"
+  });
   const dateInput = el("input", { type: "date", className: "form-control", value: getTodayStr(), required: true });
   const noteInput = el("input", { type: "text", className: "form-control", placeholder: "選填備註" });
 
@@ -1186,9 +1314,9 @@ function renderTransactionsPage() {
       showToast("請先至「帳戶管理」建立至少一個帳戶", "error");
       return;
     }
-    const amount = Math.round(Number(amountInput.value) || 0);
-    if (amount <= 0) {
-      showToast("金額必須為正整數", "error");
+    const { currency, originalAmount, exchangeRate, twdAmount } = amountField.getValues();
+    if (twdAmount <= 0) {
+      showToast("折合台幣金額必須為正整數", "error");
       return;
     }
     if (type === "transfer" && accountSelect.value === toAccountSelect.value) {
@@ -1198,7 +1326,10 @@ function renderTransactionsPage() {
 
     const payload = {
       type,
-      amount,
+      amount: twdAmount,
+      currency,
+      originalAmount,
+      exchangeRate,
       category: type === "transfer" ? "轉帳" : selectedCategory,
       accountId: accountSelect.value,
       toAccountId: type === "transfer" ? toAccountSelect.value : null,
@@ -1220,7 +1351,13 @@ function renderTransactionsPage() {
       el("option", { value: "income", selected: tx.type === "income" }, "收入"),
       el("option", { value: "transfer", selected: tx.type === "transfer" }, "轉帳")
     ]);
-    const eAmount = el("input", { type: "number", min: "1", step: "1", className: "form-control", value: String(tx.amount), required: true });
+    const eAmountField = createCurrencyAmountField({
+      defaultCurrency: tx.currency || "TWD",
+      defaultOriginalAmount: tx.originalAmount ?? tx.amount,
+      defaultRate: tx.exchangeRate || 1,
+      allowNegative: false,
+      placeholder: "金額"
+    });
     const eCategory = el("input", { type: "text", className: "form-control", value: tx.category || "" });
     const eAccount = el("select", { className: "form-control" },
       state.accounts.map((a) => el("option", { value: a.id, selected: a.id === tx.accountId }, a.name))
@@ -1234,9 +1371,9 @@ function renderTransactionsPage() {
     const form = el("form", {
       onSubmit: async (ev) => {
         ev.preventDefault();
-        const amt = Math.round(Number(eAmount.value) || 0);
-        if (amt <= 0) {
-          showToast("金額必須為正整數", "error");
+        const { currency, originalAmount, exchangeRate, twdAmount } = eAmountField.getValues();
+        if (twdAmount <= 0) {
+          showToast("折合台幣金額必須為正整數", "error");
           return;
         }
         const tVal = eType.value;
@@ -1246,7 +1383,10 @@ function renderTransactionsPage() {
         }
         const updated = {
           type: tVal,
-          amount: amt,
+          amount: twdAmount,
+          currency,
+          originalAmount,
+          exchangeRate,
           category: tVal === "transfer" ? "轉帳" : (eCategory.value.trim() || "其他"),
           accountId: eAccount.value,
           toAccountId: tVal === "transfer" ? eToAccount.value : null,
@@ -1262,7 +1402,7 @@ function renderTransactionsPage() {
       }
     }, [
       el("div", { className: "form-group", style: "margin-bottom: 8px;" }, [el("label", {}, "類型"), eType]),
-      el("div", { className: "form-group", style: "margin-bottom: 8px;" }, [el("label", {}, "金額"), eAmount]),
+      el("div", { className: "form-group", style: "margin-bottom: 8px;" }, [el("label", {}, "金額（可選外幣，自動折算台幣）"), eAmountField.container]),
       el("div", { className: "form-group", style: "margin-bottom: 8px;" }, [el("label", {}, "分類"), eCategory]),
       el("div", { className: "form-group", style: "margin-bottom: 8px;" }, [el("label", {}, "帳戶／轉出帳戶"), eAccount]),
       el("div", { className: "form-group", style: "margin-bottom: 8px;" }, [el("label", {}, "轉入帳戶（僅轉帳使用）"), eToAccount]),
@@ -1350,7 +1490,7 @@ function renderTransactionsPage() {
           ])
         : el("form", { onSubmit: handleCreateTx }, [
             el("div", { className: "form-grid" }, [
-              el("div", { className: "form-group" }, [el("label", {}, "金額（新台幣整數）"), amountInput]),
+              el("div", { className: "form-group" }, [el("label", {}, "金額（可選外幣，自動折算台幣）"), amountField.container]),
               el("div", { className: "form-group" }, [
                 el("label", {}, type === "transfer" ? "轉出帳戶" : "所屬帳戶"),
                 accountSelect
@@ -1429,19 +1569,60 @@ function renderPortfolioPage() {
   const nameInput = el("input", { type: "text", className: "form-control", placeholder: "例：元大台灣50", required: true });
   const sideSelect = el("select", { className: "form-control" }, [
     el("option", { value: "buy" }, "買進"),
+    el("option", { value: "initial" }, "期初持股（原有庫存）"),
     el("option", { value: "sell" }, "賣出"),
     el("option", { value: "dividend" }, "現金股利")
   ]);
+  const currencySelect = el("select", { className: "form-control" },
+    Object.entries(CURRENCIES).map(([code, info]) =>
+      el("option", { value: code }, info.label)
+    )
+  );
+  const rateInput = el("input", {
+    type: "number",
+    step: "any",
+    min: "0.0001",
+    className: "form-control hidden",
+    value: "1",
+    placeholder: "對台幣匯率"
+  });
+  const rateGroup = el("div", { className: "form-group hidden" }, [el("label", {}, "對台幣匯率"), rateInput]);
+
+  currencySelect.addEventListener("change", () => {
+    const cur = currencySelect.value;
+    const isTwd = cur === "TWD";
+    rateGroup.classList.toggle("hidden", isTwd);
+    rateInput.classList.toggle("hidden", isTwd);
+    rateInput.value = String(CURRENCIES[cur]?.defaultRate ?? 1);
+  });
+
   const qtyInput = el("input", { type: "number", min: "0.001", step: "any", className: "form-control", placeholder: "股數（股利可填1）", required: true });
+  const priceLabel = el("label", {}, "單價／股利");
   const priceInput = el("input", { type: "number", min: "0", step: "any", className: "form-control", placeholder: "成交單價／股利金額", required: true });
   const feeInput = el("input", { type: "number", min: "0", step: "1", className: "form-control", value: "0", required: true });
   const dateInput = el("input", { type: "date", className: "form-control", value: getTodayStr(), required: true });
+
+  sideSelect.addEventListener("change", () => {
+    if (sideSelect.value === "initial") {
+      priceLabel.textContent = "平均成本單價";
+      priceInput.placeholder = "原先持有的平均成本";
+      feeInput.value = "0";
+    } else if (sideSelect.value === "dividend") {
+      priceLabel.textContent = "股利金額";
+      priceInput.placeholder = "股利金額";
+    } else {
+      priceLabel.textContent = "成交單價";
+      priceInput.placeholder = "成交單價";
+    }
+  });
 
   const handleAddTrade = async (e) => {
     e.preventDefault();
     const symbol = symbolInput.value.trim().toUpperCase();
     const name = nameInput.value.trim() || symbol;
     const side = sideSelect.value;
+    const currency = currencySelect.value;
+    const exchangeRate = currency === "TWD" ? 1 : (Number(rateInput.value) || 1);
     const quantity = Number(qtyInput.value);
     const price = Number(priceInput.value);
     const fee = Math.round(Number(feeInput.value) || 0);
@@ -1456,6 +1637,8 @@ function renderPortfolioPage() {
       symbol,
       name,
       side,
+      currency,
+      exchangeRate,
       quantity,
       price,
       fee,
@@ -1479,6 +1662,8 @@ function renderPortfolioPage() {
     const payload = {
       symbol: pos.symbol,
       name: pos.name,
+      currency: pos.currency || "TWD",
+      exchangeRate: CURRENCIES[pos.currency]?.defaultRate || pos.exchangeRate || 1,
       currentPrice,
       updatedAt: new Date().toISOString()
     };
@@ -1548,14 +1733,16 @@ function renderPortfolioPage() {
 
     // 新增投資交易表單
     el("div", { className: "card" }, [
-      el("h2", { className: "card-title", style: "margin-bottom: 12px;" }, "新增買賣／現金股利紀錄"),
+      el("h2", { className: "card-title", style: "margin-bottom: 12px;" }, "新增期初持股／買賣／現金股利紀錄"),
       el("form", { className: "form-grid", onSubmit: handleAddTrade }, [
         el("div", { className: "form-group" }, [el("label", {}, "標的代碼"), symbolInput]),
         el("div", { className: "form-group" }, [el("label", {}, "標的名稱"), nameInput]),
         el("div", { className: "form-group" }, [el("label", {}, "交易別"), sideSelect]),
+        el("div", { className: "form-group" }, [el("label", {}, "幣別"), currencySelect]),
+        rateGroup,
         el("div", { className: "form-group" }, [el("label", {}, "股數"), qtyInput]),
-        el("div", { className: "form-group" }, [el("label", {}, "單價／股利"), priceInput]),
-        el("div", { className: "form-group" }, [el("label", {}, "手續費／稅（元）"), feeInput]),
+        el("div", { className: "form-group" }, [priceLabel, priceInput]),
+        el("div", { className: "form-group" }, [el("label", {}, "手續費／稅（台幣元）"), feeInput]),
         el("div", { className: "form-group" }, [el("label", {}, "交易日期"), dateInput]),
         el("button", { type: "submit", className: "btn btn-primary" }, "新增紀錄")
       ])
@@ -1592,6 +1779,9 @@ function renderPortfolioPage() {
                 return el("tr", {}, [
                   el("td", {}, [
                     el("strong", {}, pos.symbol),
+                    pos.currency && pos.currency !== "TWD"
+                      ? el("span", { className: "badge", style: "margin-left: 6px;" }, pos.currency)
+                      : null,
                     el("div", { className: "text-muted", style: "font-size: 12px;" }, pos.name)
                   ]),
                   el("td", { className: "num" }, formatNumber(pos.qty)),
@@ -1646,13 +1836,17 @@ function renderPortfolioPage() {
                 ])
               ]),
               el("tbody", {}, sortedTrades.map((t) => {
-                const sideText = t.side === "buy" ? "買進" : t.side === "sell" ? "賣出" : "現金股利";
+                const sideText =
+                  t.side === "buy" ? "買進" :
+                  t.side === "initial" ? "期初持股" :
+                  t.side === "sell" ? "賣出" : "現金股利";
+                const curPrefix = t.currency && t.currency !== "TWD" ? `${t.currency} ` : "";
                 return el("tr", {}, [
                   el("td", {}, t.date || ""),
                   el("td", {}, `${t.symbol} ${t.name || ""}`),
                   el("td", {}, el("span", { className: "badge" }, sideText)),
                   el("td", { className: "num" }, String(t.quantity)),
-                  el("td", { className: "num" }, String(t.price)),
+                  el("td", { className: "num" }, `${curPrefix}${t.price}`),
                   el("td", { className: "num" }, formatCurrency(t.fee)),
                   el("td", {}, el("button", {
                     type: "button",

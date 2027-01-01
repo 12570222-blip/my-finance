@@ -864,6 +864,40 @@ td.num, th.num {
   margin-top: 12px;
 }
 
+.currency-amount-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.currency-amount-wrap .currency-select {
+  width: 130px;
+  flex-shrink: 0;
+}
+
+.currency-amount-wrap .amount-input {
+  flex: 1;
+  min-width: 120px;
+}
+
+.currency-amount-wrap .rate-input {
+  width: 105px;
+  flex-shrink: 0;
+}
+
+.twd-preview {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.month-picker-sm {
+  width: auto;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+
 /* RWD 手機版 */
 @media (max-width: 960px) {
   .kpi-grid {
