@@ -17,7 +17,9 @@ import {
   updateDoc,
   deleteDoc,
   collection,
-  getDocs
+  getDocs,
+  query,
+  where
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 // ==========================================
@@ -78,6 +80,8 @@ const state = {
   authReady: false,
   user: null,
   cloudError: null,
+  ledgers: [],
+  currentLedgerId: null,
   settings: {
     email: "",
     displayName: "",
@@ -470,14 +474,20 @@ function computeDashboardMetrics(accounts, transactions, trades, holdings, curre
 // ==========================================
 // 5. localStorage 快取（前綴 my-finance）與 Firestore 資料層
 // ==========================================
-function getCacheKey(uid) {
-  return `${STORAGE_PREFIX}${uid}:cache`;
+function getCurrentLedger() {
+  return state.ledgers.find((l) => l.id === state.currentLedgerId) || null;
+}
+
+function getCacheKey(uid, ledgerId = state.currentLedgerId) {
+  return `${STORAGE_PREFIX}${uid}:${ledgerId || "default"}:cache`;
 }
 
 function saveLocalCache(uid) {
   if (!uid) return;
   try {
     const payload = {
+      ledgers: state.ledgers,
+      currentLedgerId: state.currentLedgerId,
       settings: state.settings,
       accounts: state.accounts,
       transactions: state.transactions,
@@ -486,6 +496,7 @@ function saveLocalCache(uid) {
       cachedAt: new Date().toISOString()
     };
     localStorage.setItem(getCacheKey(uid), JSON.stringify(payload));
+    localStorage.setItem(`${STORAGE_PREFIX}${uid}:lastLedgerId`, state.currentLedgerId || "");
   } catch {
     // 忽略儲存空間不足錯誤
   }
@@ -494,9 +505,12 @@ function saveLocalCache(uid) {
 function loadLocalCache(uid) {
   if (!uid) return false;
   try {
-    const raw = localStorage.getItem(getCacheKey(uid));
+    const lastId = localStorage.getItem(`${STORAGE_PREFIX}${uid}:lastLedgerId`) || "default";
+    const raw = localStorage.getItem(getCacheKey(uid, lastId));
     if (!raw) return false;
     const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed.ledgers)) state.ledgers = parsed.ledgers;
+    if (parsed.currentLedgerId) state.currentLedgerId = parsed.currentLedgerId;
     if (parsed.settings) state.settings = parsed.settings;
     if (Array.isArray(parsed.accounts)) state.accounts = parsed.accounts;
     if (Array.isArray(parsed.transactions)) state.transactions = parsed.transactions;
@@ -512,6 +526,7 @@ function clearLocalCache(uid) {
   if (!uid) return;
   try {
     localStorage.removeItem(getCacheKey(uid));
+    localStorage.removeItem(`${STORAGE_PREFIX}${uid}:lastLedgerId`);
   } catch {
     // ignore
   }
@@ -520,7 +535,7 @@ function clearLocalCache(uid) {
 function formatCloudError(err) {
   const code = err?.code || "";
   if (code === "permission-denied" || (err?.message || "").includes("permissions")) {
-    return "Cloud Firestore 權限不足（Missing or insufficient permissions）：請至 Firebase Console → Firestore Database → 規則，貼上 PRD.md 的安全規則並點擊「發布」。目前暫存於本機 localStorage。";
+    return "Cloud Firestore 權限不足（Missing or insufficient permissions）：請至 Firebase Console → Firestore Database → 規則，貼上 firestore.rules 的安全規則並點擊「發布」。目前暫存於本機 localStorage。";
   }
   if (code === "unavailable" || (err?.message || "").includes("offline")) {
     return "目前無法連線至 Cloud Firestore（或尚未建立 Firestore 資料庫），資料暫存於本機 localStorage。";
@@ -528,13 +543,19 @@ function formatCloudError(err) {
   return `Cloud Firestore 同步失敗（${err?.message || err}），資料暫存於本機 localStorage。`;
 }
 
-function userCol(name) {
-  return collection(db, "users", state.user.uid, name);
+function ledgerCol(name) {
+  return collection(db, "ledgers", state.currentLedgerId, name);
 }
 
 async function cloudAdd(colName, payload) {
+  if (!state.currentLedgerId || String(state.currentLedgerId).startsWith("local_")) {
+    return {
+      id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      synced: false
+    };
+  }
   try {
-    const ref = await addDoc(userCol(colName), payload);
+    const ref = await addDoc(ledgerCol(colName), payload);
     state.cloudError = null;
     return { id: ref.id, synced: true };
   } catch (err) {
@@ -547,9 +568,11 @@ async function cloudAdd(colName, payload) {
 }
 
 async function cloudUpdate(colName, docId, updated) {
-  if (String(docId).startsWith("local_")) return { synced: false };
+  if (String(docId).startsWith("local_") || String(state.currentLedgerId).startsWith("local_")) {
+    return { synced: false };
+  }
   try {
-    await updateDoc(doc(db, "users", state.user.uid, colName, docId), updated);
+    await updateDoc(doc(db, "ledgers", state.currentLedgerId, colName, docId), updated);
     state.cloudError = null;
     return { synced: true };
   } catch (err) {
@@ -559,9 +582,11 @@ async function cloudUpdate(colName, docId, updated) {
 }
 
 async function cloudDelete(colName, docId) {
-  if (String(docId).startsWith("local_")) return { synced: false };
+  if (String(docId).startsWith("local_") || String(state.currentLedgerId).startsWith("local_")) {
+    return { synced: false };
+  }
   try {
-    await deleteDoc(doc(db, "users", state.user.uid, colName, docId));
+    await deleteDoc(doc(db, "ledgers", state.currentLedgerId, colName, docId));
     state.cloudError = null;
     return { synced: true };
   } catch (err) {
@@ -570,35 +595,30 @@ async function cloudDelete(colName, docId) {
   }
 }
 
-async function loadUserData(user) {
-  const uid = user.uid;
-  const userDocRef = doc(db, "users", uid);
-  const userSnap = await getDoc(userDocRef);
-
-  if (!userSnap.exists()) {
-    const initialSettings = {
-      email: user.email || "",
-      displayName: user.displayName || user.email?.split("@")[0] || "理財使用者",
-      targetAllocation: { cash: 40, stock: 60 },
-      createdAt: new Date().toISOString()
-    };
-    await setDoc(userDocRef, initialSettings);
-    state.settings = initialSettings;
-  } else {
-    const data = userSnap.data();
-    state.settings = {
-      email: data.email || user.email || "",
-      displayName: data.displayName || user.displayName || "理財使用者",
-      targetAllocation: data.targetAllocation || { cash: 40, stock: 60 },
-      createdAt: data.createdAt || ""
-    };
+async function migrateLegacyUserDataToLedger(uid, ledgerId) {
+  const legacyCols = ["accounts", "transactions", "trades"];
+  for (const colName of legacyCols) {
+    const snap = await getDocs(collection(db, "users", uid, colName));
+    for (const d of snap.docs) {
+      await setDoc(doc(db, "ledgers", ledgerId, colName, d.id), d.data());
+    }
   }
+  const holdingSnap = await getDocs(collection(db, "users", uid, "holdings"));
+  for (const d of holdingSnap.docs) {
+    await setDoc(doc(db, "ledgers", ledgerId, "holdings", d.id), d.data());
+  }
+}
+
+async function loadLedgerData(ledgerId) {
+  const ledger = state.ledgers.find((l) => l.id === ledgerId);
+  state.currentLedgerId = ledgerId;
+  state.settings.targetAllocation = ledger?.targetAllocation || { cash: 40, stock: 60 };
 
   const [accSnap, txSnap, tradeSnap, holdingSnap] = await Promise.all([
-    getDocs(collection(db, "users", uid, "accounts")),
-    getDocs(collection(db, "users", uid, "transactions")),
-    getDocs(collection(db, "users", uid, "trades")),
-    getDocs(collection(db, "users", uid, "holdings"))
+    getDocs(collection(db, "ledgers", ledgerId, "accounts")),
+    getDocs(collection(db, "ledgers", ledgerId, "transactions")),
+    getDocs(collection(db, "ledgers", ledgerId, "trades")),
+    getDocs(collection(db, "ledgers", ledgerId, "holdings"))
   ]);
 
   state.accounts = accSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -609,7 +629,66 @@ async function loadUserData(user) {
     state.holdings[d.id] = { symbol: d.id, ...d.data() };
   });
 
-  saveLocalCache(uid);
+  saveLocalCache(state.user.uid);
+}
+
+async function loadUserData(user) {
+  const uid = user.uid;
+  const userEmail = (user.email || "").trim().toLowerCase();
+  const userDocRef = doc(db, "users", uid);
+  const userSnap = await getDoc(userDocRef);
+
+  let lastLedgerId = null;
+  if (!userSnap.exists()) {
+    const initialUser = {
+      email: userEmail,
+      displayName: user.displayName || userEmail.split("@")[0] || "理財使用者",
+      lastLedgerId: null,
+      createdAt: new Date().toISOString()
+    };
+    await setDoc(userDocRef, initialUser);
+    state.settings = {
+      email: initialUser.email,
+      displayName: initialUser.displayName,
+      targetAllocation: { cash: 40, stock: 60 },
+      createdAt: initialUser.createdAt
+    };
+  } else {
+    const data = userSnap.data();
+    lastLedgerId = data.lastLedgerId || null;
+    state.settings = {
+      email: data.email || userEmail,
+      displayName: data.displayName || user.displayName || "理財使用者",
+      targetAllocation: data.targetAllocation || { cash: 40, stock: 60 },
+      createdAt: data.createdAt || ""
+    };
+  }
+
+  const ledgerQ = query(collection(db, "ledgers"), where("memberEmails", "array-contains", userEmail));
+  const ledgerSnap = await getDocs(ledgerQ);
+  state.ledgers = ledgerSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+
+  if (state.ledgers.length === 0) {
+    const defaultLedger = {
+      name: "個人帳本",
+      ownerUid: uid,
+      ownerEmail: userEmail,
+      memberEmails: [userEmail],
+      targetAllocation: state.settings.targetAllocation || { cash: 40, stock: 60 },
+      createdAt: new Date().toISOString()
+    };
+    const newLedgerRef = await addDoc(collection(db, "ledgers"), defaultLedger);
+    state.ledgers = [{ id: newLedgerRef.id, ...defaultLedger }];
+    await migrateLegacyUserDataToLedger(uid, newLedgerRef.id);
+    await updateDoc(userDocRef, { lastLedgerId: newLedgerRef.id });
+    lastLedgerId = newLedgerRef.id;
+  }
+
+  const targetId = state.ledgers.some((l) => l.id === lastLedgerId)
+    ? lastLedgerId
+    : state.ledgers[0].id;
+
+  await loadLedgerData(targetId);
 }
 
 // ==========================================
@@ -653,6 +732,18 @@ function updateShellVisibility(isLoggedIn, route) {
     document.querySelectorAll(".nav-link").forEach((link) => {
       link.classList.toggle("active", link.dataset.route === route);
     });
+
+    const ledgerSelect = document.getElementById("ledger-select");
+    if (ledgerSelect) {
+      ledgerSelect.replaceChildren(
+        ...state.ledgers.map((l) => {
+          const isShared = Array.isArray(l.memberEmails) && l.memberEmails.length > 1;
+          return el("option", { value: l.id, selected: l.id === state.currentLedgerId },
+            `${l.name || "未命名帳本"}${isShared ? ` (共享 ${l.memberEmails.length} 人)` : ""}`
+          );
+        })
+      );
+    }
   }
 }
 
@@ -1668,7 +1759,7 @@ function renderPortfolioPage() {
       updatedAt: new Date().toISOString()
     };
     try {
-      await setDoc(doc(db, "users", state.user.uid, "holdings", pos.symbol), payload);
+      await setDoc(doc(db, "ledgers", state.currentLedgerId, "holdings", pos.symbol), payload);
       state.cloudError = null;
       state.holdings[pos.symbol] = payload;
       saveLocalCache(state.user.uid);
@@ -1865,6 +1956,59 @@ function renderPortfolioPage() {
 // 12. 系統設定頁（N6 備份匯出與目標配置）
 // ==========================================
 function renderSettingsPage() {
+  const currentLedger = getCurrentLedger();
+  const isOwner = currentLedger && currentLedger.ownerUid === state.user?.uid;
+  const memberEmails = Array.isArray(currentLedger?.memberEmails) ? currentLedger.memberEmails : [];
+
+  const memberInput = el("input", {
+    type: "email",
+    className: "form-control",
+    placeholder: "輸入成員 Gmail（例：partner@gmail.com）",
+    required: true
+  });
+
+  const handleAddMember = async (e) => {
+    e.preventDefault();
+    if (!currentLedger || !isOwner) return;
+    const email = memberInput.value.trim().toLowerCase();
+    if (!email || !email.includes("@")) {
+      showToast("請輸入有效的 Gmail 電子郵件", "error");
+      return;
+    }
+    if (memberEmails.includes(email)) {
+      showToast("此成員已在帳本名單中", "info");
+      return;
+    }
+    const updatedEmails = [...memberEmails, email];
+    try {
+      await updateDoc(doc(db, "ledgers", currentLedger.id), { memberEmails: updatedEmails });
+      currentLedger.memberEmails = updatedEmails;
+      saveLocalCache(state.user.uid);
+      showToast(`已將 ${email} 加入共享成員`, "success");
+      renderApp();
+    } catch (err) {
+      showToast(`新增成員失敗：${err.message}`, "error");
+    }
+  };
+
+  const handleRemoveMember = async (emailToRemove) => {
+    if (!currentLedger || !isOwner) return;
+    if (emailToRemove === currentLedger.ownerEmail) {
+      showToast("無法移除帳本建立者", "error");
+      return;
+    }
+    const updatedEmails = memberEmails.filter((m) => m !== emailToRemove);
+    try {
+      await updateDoc(doc(db, "ledgers", currentLedger.id), { memberEmails: updatedEmails });
+      currentLedger.memberEmails = updatedEmails;
+      saveLocalCache(state.user.uid);
+      showToast(`已移除成員 ${emailToRemove}`, "success");
+      renderApp();
+    } catch (err) {
+      showToast(`移除成員失敗：${err.message}`, "error");
+    }
+  };
+
   const cashInput = el("input", {
     type: "number",
     min: "0",
@@ -1898,9 +2042,10 @@ function renderSettingsPage() {
       return;
     }
     try {
-      await updateDoc(doc(db, "users", state.user.uid), {
+      await updateDoc(doc(db, "ledgers", state.currentLedgerId), {
         targetAllocation: { cash, stock }
       });
+      if (currentLedger) currentLedger.targetAllocation = { cash, stock };
       state.settings.targetAllocation = { cash, stock };
       saveLocalCache(state.user.uid);
       showToast("目標資產配置已更新", "success");
@@ -1917,6 +2062,7 @@ function renderSettingsPage() {
         email: state.settings.email,
         displayName: state.settings.displayName
       },
+      ledger: currentLedger,
       settings: state.settings,
       accounts: state.accounts,
       transactions: state.transactions,
@@ -1942,6 +2088,38 @@ function renderSettingsPage() {
         el("h1", { className: "page-title" }, "系統設定"),
         el("p", { className: "page-subtitle" }, "管理目標資產配置比例、備份資料與帳號工作階段")
       ])
+    ]),
+
+    el("div", { className: "card" }, [
+      el("h2", { className: "card-title", style: "margin-bottom: 8px;" }, "帳本與共享成員管理（memberEmails）"),
+      el("p", { className: "text-muted", style: "font-size: 13px; margin-bottom: 12px;" },
+        `目前帳本：${currentLedger?.name || "預設帳本"} · 建立者：${currentLedger?.ownerEmail || state.settings.email}`
+      ),
+      el("div", { style: "display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px;" },
+        memberEmails.map((email) =>
+          el("div", { className: "account-row", style: "padding: 8px 0;" }, [
+            el("div", {}, [
+              el("span", { style: "font-weight: 600;" }, email),
+              email === currentLedger?.ownerEmail
+                ? el("span", { className: "badge badge-primary", style: "margin-left: 8px;" }, "建立者")
+                : el("span", { className: "badge", style: "margin-left: 8px;" }, "共享成員")
+            ]),
+            isOwner && email !== currentLedger?.ownerEmail
+              ? el("button", {
+                  type: "button",
+                  className: "btn btn-danger btn-sm",
+                  onClick: () => handleRemoveMember(email)
+                }, "移除")
+              : null
+          ])
+        )
+      ),
+      isOwner
+        ? el("form", { className: "form-grid", onSubmit: handleAddMember }, [
+            el("div", { className: "form-group" }, [el("label", {}, "新增成員 Gmail"), memberInput]),
+            el("button", { type: "submit", className: "btn btn-primary" }, "加入成員")
+          ])
+        : el("p", { className: "text-muted", style: "font-size: 13px;" }, "您目前為受邀成員，僅帳本建立者可新增或移除成員。")
     ]),
 
     el("div", { className: "card" }, [
@@ -1979,6 +2157,8 @@ async function handleLogout() {
   try {
     await signOut(auth);
     clearLocalCache(uid);
+    state.ledgers = [];
+    state.currentLedgerId = null;
     state.accounts = [];
     state.transactions = [];
     state.trades = [];
@@ -1988,6 +2168,66 @@ async function handleLogout() {
     showToast(`登出失敗：${err.message}`, "error");
   }
 }
+
+document.getElementById("ledger-select").addEventListener("change", async (e) => {
+  const newLedgerId = e.target.value;
+  if (!newLedgerId || newLedgerId === state.currentLedgerId) return;
+  try {
+    await loadLedgerData(newLedgerId);
+    await updateDoc(doc(db, "users", state.user.uid), { lastLedgerId: newLedgerId });
+    showToast("已切換帳本", "success");
+    renderApp();
+  } catch (err) {
+    showToast(`切換帳本失敗：${err.message}`, "error");
+  }
+});
+
+document.getElementById("create-ledger-btn").addEventListener("click", () => {
+  if (!state.user) return;
+  const nameInput = el("input", { type: "text", className: "form-control", placeholder: "例如：家庭共用帳本", required: true });
+  const membersInput = el("input", { type: "text", className: "form-control", placeholder: "選填，多個 Gmail 請用逗號分隔" });
+  const form = el("form", {
+    onSubmit: async (e) => {
+      e.preventDefault();
+      const name = nameInput.value.trim();
+      if (!name) return;
+      const ownerEmail = (state.user.email || "").trim().toLowerCase();
+      const extraEmails = membersInput.value
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s && s.includes("@"));
+      const memberEmails = [...new Set([ownerEmail, ...extraEmails])];
+
+      const payload = {
+        name,
+        ownerUid: state.user.uid,
+        ownerEmail,
+        memberEmails,
+        targetAllocation: { cash: 40, stock: 60 },
+        createdAt: new Date().toISOString()
+      };
+      try {
+        const ref = await addDoc(collection(db, "ledgers"), payload);
+        state.ledgers.push({ id: ref.id, ...payload });
+        await loadLedgerData(ref.id);
+        await updateDoc(doc(db, "users", state.user.uid), { lastLedgerId: ref.id });
+        closeModal();
+        showToast(`已建立帳本「${name}」`, "success");
+        renderApp();
+      } catch (err) {
+        showToast(`建立帳本失敗：${err.message}`, "error");
+      }
+    }
+  }, [
+    el("div", { className: "form-group", style: "margin-bottom: 10px;" }, [el("label", {}, "帳本名稱"), nameInput]),
+    el("div", { className: "form-group", style: "margin-bottom: 16px;" }, [el("label", {}, "初始共享成員 Gmail（選填）"), membersInput]),
+    el("div", { style: "display: flex; gap: 10px; justify-content: flex-end;" }, [
+      el("button", { type: "button", className: "btn btn-outline", onClick: closeModal }, "取消"),
+      el("button", { type: "submit", className: "btn btn-primary" }, "建立帳本")
+    ])
+  ]);
+  openModal("新增共用／個人帳本", form);
+});
 
 document.getElementById("sidebar-logout-btn").addEventListener("click", handleLogout);
 document.getElementById("modal-close-btn").addEventListener("click", closeModal);
